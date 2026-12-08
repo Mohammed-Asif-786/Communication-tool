@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Cadence · Communication practice</title>
+<style>
+:root{font:16px/1.5 system-ui;color:#18362f;background:#f2f5ef}
+*{box-sizing:border-box}body{max-width:960px;margin:auto;padding:24px}
+header,nav,.row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+header{justify-content:space-between;border-bottom:1px solid #c5d1c7;padding-bottom:16px}
+header strong{font: bold 32px Georgia}h1,h2,h3{font-family:Georgia,serif}
+h1{font-size:clamp(32px,6vw,54px);line-height:1.1;margin:32px 0 20px}
+article{background:white;padding:clamp(16px,4vw,32px);border:1px solid #d4ded4;border-radius:16px;margin:16px 0}
+button,select,input,textarea{font:inherit;border:1px solid #aabbb1;border-radius:8px;padding:9px 14px}
+button,select{cursor:pointer}button{background:white;color:#173b31}
+.primary,button[aria-current=true]{background:#185944;color:white}
+button:disabled{opacity:.5;cursor:default}label{display:block;margin:12px 0 4px;font-weight:600}
+textarea,input{width:100%}textarea{min-height:155px;resize:vertical}
+blockquote{margin:18px 0;border-left:4px solid #d1a859;padding-left:16px;font:24px/1.35 Georgia}
+[hidden]{display:none!important}#auth{max-width:440px;margin:48px auto}
+#notice{color:#923d26;min-height:1.5em}#mic.active{background:#ffebe1;animation:pulse 1s infinite alternate}
+@keyframes pulse{to{box-shadow:0 0 0 5px #ffd5c4}}@media(prefers-reduced-motion:reduce){ #mic.active{animation:none}}
+.gauge{width:92px;aspect-ratio:1;border-radius:50%;display:grid;place-items:center;background:conic-gradient(#207753 var(--score),#e3eae3 0)}
+.gauge b{background:white;border-radius:50%;width:72px;aspect-ratio:1;display:grid;place-items:center}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,270px),1fr));gap:16px}
+.scroll{overflow-x:auto}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:8px;border-bottom:1px solid #ddd}
+pre{white-space:pre-wrap;font:inherit}canvas{max-height:230px}a{color:#175c45}
+</style>
+<header><strong>Cadence</strong><nav id="nav" hidden>
+<button data-tab="practice">Practice</button><button data-tab="dashboard">Dashboard</button>
+<button data-tab="exercises">Exercises</button><button id="logout">Log out</button></nav></header>
+<p id="notice" role="alert"></p>
+<main>
+<!-- Account entry -->
+<section id="auth" hidden><h1>Welcome to Cadence</h1><article><form id="account">
+<label for="username">Username</label><input id="username" required minlength="3" maxlength="32" autocomplete="username">
+<label for="password">Password</label><input id="password" type="password" required minlength="8" maxlength="128" autocomplete="current-password">
+<p class="row"><button class="primary" value="login">Log in</button><button value="register">Create account</button></p>
+</form></article></section>
+<!-- Practice and saved reports -->
+<section id="practice" hidden><h1>Practice studio</h1><article>
+<label for="mode">Practice mode</label><div class="row"><select id="mode"><option value="interview">Interview answer</option><option value="presentation">Presentation</option><option value="casual">Casual conversation</option><option value="writing">Email / Writing</option></select><button id="shuffle">New prompt</button></div>
+<blockquote id="prompt"></blockquote><label for="draft">Your response</label><textarea id="draft"></textarea>
+<div id="interim" aria-live="off"></div><p class="row"><button id="mic">● Start microphone</button><span id="micStatus" role="status"></span></p>
+<label for="seconds">Duration in seconds</label><input id="seconds" type="number" min="1" max="3600" step="1" placeholder="Auto-timed, or enter your duration">
+<p><button id="submit" class="primary">Analyze response</button></p></article></section>
+<section id="result" hidden><article><div class="row"><div class="gauge" id="gauge"><b id="score"></b></div><h2>Session report</h2></div>
+<div id="detail"></div><a id="export">Download text report</a></article></section>
+<!-- Dashboard -->
+<section id="dashboard" hidden><h1>Your dashboard</h1><article><p id="summary"></p><div id="extremes" class="row"></div></article>
+<div class="grid"><article><h2>Score over time</h2><canvas id="scores"></canvas></article><article><h2>Filler word trend</h2><canvas id="fillers"></canvas></article></div>
+<article><h2>Practice history</h2><div class="scroll"><table><thead><tr><th>Date</th><th>Mode</th><th>Score</th><th>Fillers</th><th>Report</th></tr></thead><tbody id="rows"></tbody></table></div>
+<p class="row"><button id="prev">Previous</button><span id="page"></span><button id="next">Next</button></p></article></section>
+<section id="exercises" hidden><h1>Daily exercises</h1><div id="drills"></div></section>
+</main>
+<script defer src="https://cdn.jsdelivr.net/npm/chart.js@4.4.9/dist/chart.umd.min.js"></script>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const labels = {interview:'Interview answer',presentation:'Presentation',casual:'Casual conversation',writing:'Email / Writing'};
+const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
+let tab='', version=0, promptVersion=0, page=1, started=0, recording=null, busy=false, charts=[];
+function node(tag,text){const el=document.createElement(tag);el.textContent=text;return el}
+function notice(message=''){$('notice').textContent=message}
+function stopMic(){if(recording)recording.stop()}
+function accountView(){
+  version++;promptVersion++;tab='';stopMic();resetDraft();$('prompt').textContent='';
+  for(const id of ['nav','practice','result','dashboard','exercises'])$(id).hidden=true;
+  $('auth').hidden=false;$('password').value='';
+}
+async function api(path,body){
+  const options=body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)};
+  const response=await fetch('/api/'+path,options);
+  const data=await response.json();
+  if(!response.ok){
+    if(response.status===401 && path!=='login')accountView();
+    throw Error(data.error || 'Request failed.');
+  }
+  return data;
+}
+function run(action){return async event=>{notice();try{await action(event)}catch(error){notice(error.message)}}}
+function resetDraft(){started=0;$('draft').value='';$('seconds').value='';$('interim').textContent='';$('micStatus').textContent=''}
+async function newPrompt(){
+  const ticket=++promptVersion;
+  $('prompt').textContent='';resetDraft();
+  const data=await api('prompt?mode='+$('mode').value);
+  if(ticket===promptVersion)$('prompt').textContent=data.prompt;
+}
+async function show(name){
+  const ticket=++version;tab=name;stopMic();notice();
+  $('auth').hidden=true;$('nav').hidden=false;$('result').hidden=true;
+  for(const id of ['practice','dashboard','exercises'])$(id).hidden=id!==name;
+  document.querySelectorAll('[data-tab]').forEach(b=>b.setAttribute('aria-current',String(b.dataset.tab===name)));
+  if(name==='practice' && !$('prompt').textContent)await newPrompt();
+  if(name==='dashboard')await dashboard(ticket);
+  if(name==='exercises'){
+    const d=await api('exercises');if(ticket!==version)return;
+    $('drills').replaceChildren();
+    for(const [title,text,mode] of [['Tongue twister',d.tongue_twister,'presentation'],['60-second impromptu',d.impromptu_topic,'interview'],['Replace the filler',d.filler_drill,'casual']]){
+      const card=node('article',''),button=node('button','Practice this exercise');
+      button.onclick=run(async()=>{
+        if(!canReplace())return;
+        ++promptVersion;resetDraft();$('mode').value=mode;$('prompt').textContent=text;await show('practice');
+      });
+      card.append(node('h2',title),node('p',text),button);$('drills').append(card);
+    }
+  }
+}
+function canReplace(){return !$('draft').value.trim() || confirm('Replace your current response?')}
+let previousMode='interview';
+$('mode').onfocus=()=>{previousMode=$('mode').value};
+$('mode').onchange=run(async()=>{
+  if(!canReplace()){$('mode').value=previousMode;return}
+  previousMode=$('mode').value;$('result').hidden=true;await newPrompt();
+});
+$('shuffle').onclick=run(async()=>{if(canReplace()){$('result').hidden=true;await newPrompt()}});
+$('account').onsubmit=run(async e=>{
+  e.preventDefault();await api(e.submitter?.value || 'login',{username:$('username').value,password:$('password').value});
+  $('password').value='';page=1;await show('practice');
+});
+$('logout').onclick=run(async()=>{await api('logout',{});accountView()});
+document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=run(()=>show(b.dataset.tab)));
+$('draft').oninput=()=>{if(!started)started=Date.now()};
+
+// Keep interim recognition separate from the editable, committed transcript.
+function controls(){
+  for(const id of ['submit','shuffle','mode'])$(id).disabled=busy || !!recording;
+  $('mic').disabled=busy || !Speech;$('draft').readOnly=busy || !!recording;
+}
+$('mic').onclick=run(()=>{
+  if(recording){stopMic();return}
+  const rec=new Speech();rec.lang='en-US';rec.continuous=true;rec.interimResults=true;
+  const initial=$('draft').value.trim(), initialPrompt=$('prompt').textContent;
+  rec.onresult=e=>{
+    if(recording!==rec || tab!=='practice' || initialPrompt!==$('prompt').textContent)return;
+    const final=[initial],partial=[];
+    for(const item of e.results)(item.isFinal?final:partial).push(item[0].transcript.trim());
+    $('draft').value=final.filter(Boolean).join(' ');$('interim').textContent=partial.join(' ');
+  };
+  rec.onerror=e=>{$('micStatus').textContent=e.error==='not-allowed'?'Microphone permission denied. Type your response below.':'Microphone stopped ('+e.error+'). You can type your response.'};
+  rec.onend=()=>{
+    if(recording!==rec)return;
+    recording=null;$('interim').textContent='';$('mic').classList.remove('active');
+    $('mic').textContent='● Start microphone';controls();
+    if(tab==='practice' && !$('seconds').value && started)$('seconds').value=Math.max(1,Math.round((Date.now()-started)/1000));
+  };
+  rec.start();recording=rec;if(!started)started=Date.now();$('seconds').value='';
+  $('micStatus').textContent='';$('mic').textContent='■ Stop microphone';$('mic').classList.add('active');controls();
+});
+$('submit').onclick=run(async()=>{
+  if(!started && !$('seconds').value)throw Error('Type a response or enter the duration.');
+  const duration=$('seconds').value?Number($('seconds').value):Math.max(1,Math.round((Date.now()-started)/1000));
+  if(!$('prompt').textContent)throw Error('Choose a prompt first.');
+  const ticket=version;busy=true;controls();
+  try{
+    const data=await api('analyze',{mode:$('mode').value,prompt:$('prompt').textContent,transcript:$('draft').value,duration});
+    if(ticket===version){$('seconds').value=duration;report(data)}
+  }finally{busy=false;controls()}
+});
+
+// Insert transcript, prompt, and coaching as plain text.
+function report(data){
+  const r=data.report,detail=$('detail');
+  $('result').hidden=false;$('score').textContent=r.score+'/100';$('gauge').style.setProperty('--score',r.score+'%');
+  detail.replaceChildren(node('h3',data.prompt),node('p',data.transcript));
+  const counts=items=>items.map(i=>i.word+' × '+i.count).join(', ') || 'None flagged';
+  const facts=[
+    ['Pace',r.wpm+' WPM · '+r.pace_feedback],['Fillers',r.filler_count+' · '+counts(r.fillers)],
+    ['Vocabulary richness',(r.vocab_richness*100).toFixed(1)+'%'],['Average sentence',r.average_sentence_length+' words'],
+    ['Reading ease',r.readability+'/100'],['Repeated words',counts(r.repetition)],['Tone',r.sentiment],
+    ['Clarity',r.hints.join(' ') || 'No issues flagged by the rules.']
+  ];
+  const list=node('dl','');
+  for(const [key,value] of facts)list.append(node('dt',key),node('dd',value));
+  detail.append(list,node('h3','Next time'));
+  const tips=node('ol','');r.tips.forEach(t=>tips.append(node('li',t)));detail.append(tips);
+  const formula=node('details','');formula.append(node('summary','How your score was calculated'),node('p',r.score_formula));
+  Object.entries(r.score_breakdown).forEach(([k,v])=>formula.append(node('p',k+' · '+v.score+'/100 · weight '+v.weight)));
+  detail.append(formula);
+  if(r.coaching)detail.append(node('h3','Additional coaching'),node('p',r.coaching));
+  $('export').href='/api/report/'+data.id+'?download=1';$('result').scrollIntoView({block:'start'});
+}
+function reportButton(id,text){
+  const b=node('button',text);
+  b.onclick=run(async()=>{const ticket=++version;const data=await api('report/'+id);if(ticket===version)report(data)});
+  return b;
+}
+async function dashboard(ticket){
+  const [s,h]=await Promise.all([api('stats'),api('history?page='+page)]);
+  if(ticket!==version)return;
+  $('summary').textContent=s.total_sessions+' sessions · '+s.streak+'-day streak · Average speaking pace: '+(s.average_pace===null?'—':s.average_pace+' WPM');
+  $('extremes').replaceChildren();
+  for(const [label,item] of [['Best',s.best],['Lowest',s.worst]])if(item)$('extremes').append(reportButton(item.id,label+' · '+item.score+'/100'));
+  $('rows').replaceChildren();
+  for(const item of h.sessions){
+    const row=node('tr','');
+    for(const value of [new Date(item.created_at).toLocaleString(),labels[item.mode],item.score,item.filler_count])row.append(node('td',value));
+    const cell=node('td','');cell.append(reportButton(item.id,'View'));row.append(cell);$('rows').append(row);
+  }
+  $('page').textContent=s.total_sessions?'Page '+page:'Complete a practice session to start your history.';
+  $('prev').disabled=page<=1;$('next').disabled=!h.has_more;
+  charts.forEach(c=>c.destroy());charts=[];
+  if(!window.Chart){notice('Charts could not load. Scores and filler counts are available in the history table.');return}
+  for(const [id,key,label] of [['scores','score','Score'],['fillers','filler_count','Fillers']]){
+    charts.push(new Chart($(id),{type:'line',data:{labels:s.trend.map(i=>new Date(i.created_at).toLocaleString()),
+      datasets:[{label,data:s.trend.map(i=>i[key]),borderColor:'#217152',backgroundColor:'#217152'}]},
+      options:{plugins:{legend:{display:false}},scales:{y:{beginAtZero:true,suggestedMax:key==='score'?100:1}}}}));
+  }
+}
+$('prev').onclick=run(()=>{page=Math.max(1,page-1);return show('dashboard')});
+$('next').onclick=run(()=>{page++;return show('dashboard')});
+controls();
+if(!Speech)$('mic').textContent='Microphone unavailable · type your response';
+window.addEventListener('DOMContentLoaded',async()=>{
+  try{await api('me');await show('practice')}catch(error){accountView();if(error.message!=='Log in to continue.')notice(error.message)}
+});
+</script>
+</html>
